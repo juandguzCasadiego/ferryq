@@ -3,3 +3,4 @@
 bin
 compose.yaml
 *.md
+deploy

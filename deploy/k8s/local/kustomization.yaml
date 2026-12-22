@@ -1,0 +1,17 @@
+# For a local cluster such as kind. The database has no persistent storage and
+# the credentials are public: do not use this overlay anywhere else.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ferryq
+resources:
+  - namespace.yaml
+  - postgres.yaml
+  - ../base
+images:
+  - name: ferryq
+    newTag: dev
+secretGenerator:
+  - name: ferryq
+    literals:
+      - DATABASE_URL=postgres://ferryq:ferryq@postgres:5432/ferryq
+      - FERRYQ_API_TOKEN=local-dev-token-123

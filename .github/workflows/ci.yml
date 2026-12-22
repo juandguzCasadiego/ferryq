@@ -45,3 +45,32 @@ jobs:
       - run: ./scripts/smoke.sh
       - if: failure()
         run: docker compose logs
+
+  kubernetes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build --tag ferryq:dev .
+      - name: Create a cluster
+        run: |
+          kind create cluster --wait 2m
+          kind load docker-image ferryq:dev
+      - name: Deploy
+        run: |
+          kubectl apply -k deploy/k8s/local
+          kubectl config set-context --current --namespace ferryq
+          kubectl rollout status deployment/ferryq-api --timeout 4m
+          kubectl rollout status deployment/ferryq-worker --timeout 4m
+      - name: Run a job, replace every worker, run another
+        run: |
+          kubectl port-forward service/ferryq-api 8080:80 &
+          ./scripts/smoke.sh
+          kubectl rollout restart deployment/ferryq-worker
+          kubectl rollout status deployment/ferryq-worker --timeout 3m
+          ./scripts/smoke.sh
+      - if: failure()
+        run: |
+          kubectl get pods --all-namespaces
+          kubectl describe pods
+          kubectl logs --selector app=ferryq --all-containers --prefix --tail 50

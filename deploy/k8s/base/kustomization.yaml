@@ -1,0 +1,7 @@
+# Needs a Secret called "ferryq" with DATABASE_URL and FERRYQ_API_TOKEN, and
+# an image for "ferryq" set by the overlay.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - api.yaml
+  - worker.yaml

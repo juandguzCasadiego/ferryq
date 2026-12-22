@@ -1,0 +1,47 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ferryq-worker
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: ferryq, component: worker }
+  template:
+    metadata:
+      labels: { app: ferryq, component: worker }
+    spec:
+      automountServiceAccountToken: false
+      # Longer than the time a worker takes to drain its running jobs.
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile: { type: RuntimeDefault }
+      initContainers:
+        # Safe in every replica: migrations take a lock and run once.
+        - name: migrate
+          image: ferryq
+          args: [migrate]
+          envFrom: &env
+            - secretRef: { name: ferryq }
+          securityContext: &locked
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+      containers:
+        - name: worker
+          image: ferryq
+          args: [work]
+          envFrom: *env
+          securityContext: *locked
+          ports:
+            - { name: admin, containerPort: 9090 }
+          livenessProbe:
+            httpGet: { path: /healthz, port: admin }
+          readinessProbe:
+            httpGet: { path: /readyz, port: admin }
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            requests: { cpu: 50m, memory: 32Mi }
+            limits: { memory: 128Mi }
