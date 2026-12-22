@@ -67,8 +67,16 @@ func NewWorker(pool *pgxpool.Pool, id string) *Worker {
 
 const (
 	reapBatch    = 100
-	writeTimeout = 10 * time.Second
+	queryTimeout = 10 * time.Second
 )
+
+// detach returns a context for one query that a shutdown does not cancel.
+// Cancelling a query in flight closes its connection, and the server may have
+// committed it already: a claimed job would then sit idle until its lease ran
+// out.
+func detach(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), queryTimeout)
+}
 
 // Run works until ctx is cancelled, then stops claiming and waits for the
 // jobs in progress.
@@ -83,8 +91,11 @@ func (w *Worker) Run(ctx context.Context) {
 	slots := make(chan struct{}, w.Concurrency)
 	for ctx.Err() == nil {
 		n := takeSlots(ctx, slots)
-		claimed, err := Claim(ctx, w.Pool, w.Queue, w.ID, n, w.Lease)
-		if err != nil && ctx.Err() == nil {
+		if n == 0 {
+			break
+		}
+		claimed, err := w.claim(ctx, n)
+		if err != nil {
 			w.Logger.Error("claim failed", "error", err)
 		}
 		for range n - len(claimed) {
@@ -126,6 +137,24 @@ func takeSlots(ctx context.Context, slots chan struct{}) int {
 	}
 }
 
+func (w *Worker) claim(ctx context.Context, n int) ([]Job, error) {
+	ctx, cancel := detach(ctx)
+	defer cancel()
+	return Claim(ctx, w.Pool, w.Queue, w.ID, n, w.Lease)
+}
+
+func (w *Worker) heartbeat(ctx context.Context, job Job) error {
+	ctx, cancel := detach(ctx)
+	defer cancel()
+	return Heartbeat(ctx, w.Pool, job, w.Lease)
+}
+
+func (w *Worker) reap(ctx context.Context) (retried, buried int, err error) {
+	ctx, cancel := detach(ctx)
+	defer cancel()
+	return Reap(ctx, w.Pool, reapBatch)
+}
+
 func (w *Worker) process(ctx context.Context, job Job) {
 	log := w.Logger.With("job", job.ID, "kind", job.Kind, "attempt", job.Attempt)
 	start := time.Now()
@@ -152,7 +181,7 @@ func (w *Worker) process(ctx context.Context, job Job) {
 // save records the result of a job. It does so even when ctx was cancelled by
 // a shutdown.
 func (w *Worker) save(ctx context.Context, job Job, result error, log *slog.Logger) Outcome {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
+	ctx, cancel := detach(ctx)
 	defer cancel()
 
 	var err error
@@ -194,14 +223,14 @@ func (w *Worker) call(ctx context.Context, job Job, log *slog.Logger) (err error
 func (w *Worker) heartbeatLoop(ctx context.Context, cancel context.CancelCauseFunc, job Job, log *slog.Logger) {
 	renewed := time.Now()
 	for sleep(ctx, w.Lease/3) {
-		err := Heartbeat(ctx, w.Pool, job, w.Lease)
+		err := w.heartbeat(ctx, job)
 		switch {
 		case err == nil:
 			renewed = time.Now()
 		case errors.Is(err, ErrLeaseLost) || time.Since(renewed) >= w.Lease:
 			cancel(ErrLeaseLost)
 			return
-		case ctx.Err() == nil:
+		default:
 			log.Warn("heartbeat failed", "error", err)
 		}
 	}
@@ -209,11 +238,9 @@ func (w *Worker) heartbeatLoop(ctx context.Context, cancel context.CancelCauseFu
 
 func (w *Worker) reapLoop(ctx context.Context) {
 	for sleep(ctx, w.Lease/2) {
-		retried, buried, err := Reap(ctx, w.Pool, reapBatch)
+		retried, buried, err := w.reap(ctx)
 		if err != nil {
-			if ctx.Err() == nil {
-				w.Logger.Error("reap failed", "error", err)
-			}
+			w.Logger.Error("reap failed", "error", err)
 			continue
 		}
 		if retried+buried > 0 {

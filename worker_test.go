@@ -208,3 +208,28 @@ func TestDrainTimeoutReturnsJobToTheQueue(t *testing.T) {
 		t.Errorf("job is %s after a forced shutdown, want pending", state)
 	}
 }
+
+// Cancelling a claim in flight could leave a job leased to a worker that is
+// gone, and could hold up pool.Close for 15 seconds.
+func TestShutdownLeavesNoJobBehind(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `INSERT INTO jobs (kind) SELECT 'k' FROM generate_series(1, 20000)`); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 60 {
+		stop := start(t, newWorker(pool, "w1", func(context.Context, ferryq.Job) error { return nil }))
+		time.Sleep(time.Duration(i%12) * time.Millisecond)
+		stop()
+		var running int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE state = 'running'`).Scan(&running); err != nil {
+			t.Fatal(err)
+		}
+		if running > 0 {
+			t.Fatalf("shutdown %d left %d jobs running", i, running)
+		}
+	}
+	if n := pool.Stat().NewConnsCount(); n > int64(pool.Config().MaxConns) {
+		t.Errorf("opened %d connections: shutdown is breaking them", n)
+	}
+}
