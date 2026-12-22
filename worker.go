@@ -16,6 +16,16 @@ import (
 // schedules a retry. The context is cancelled if the lease is lost.
 type Handler func(ctx context.Context, job Job) error
 
+// Outcome says how one attempt at a job ended.
+type Outcome string
+
+const (
+	Succeeded Outcome = "succeeded"
+	Retried   Outcome = "retried" // failed, with attempts left
+	Buried    Outcome = "buried"  // failed for the last time
+	Lost      Outcome = "lost"    // lease lost, or the result could not be saved
+)
+
 // Worker claims jobs from one queue and runs them. Set the fields before
 // calling Run and do not change them afterwards.
 type Worker struct {
@@ -33,6 +43,9 @@ type Worker struct {
 	// their contexts are cancelled.
 	DrainTimeout time.Duration
 	Logger       *slog.Logger
+	// Observe, if set, is called after every attempt. It must be safe for
+	// concurrent use.
+	Observe func(Job, Outcome, time.Duration)
 }
 
 // NewWorker returns a Worker with default settings and no handlers.
@@ -115,6 +128,7 @@ func takeSlots(ctx context.Context, slots chan struct{}) int {
 
 func (w *Worker) process(ctx context.Context, job Job) {
 	log := w.Logger.With("job", job.ID, "kind", job.Kind, "attempt", job.Attempt)
+	start := time.Now()
 
 	runCtx, cancel := context.WithCancelCause(ctx)
 	var heartbeat sync.WaitGroup
@@ -124,23 +138,41 @@ func (w *Worker) process(ctx context.Context, job Job) {
 	cancel(nil)
 	heartbeat.Wait()
 
+	outcome := Lost
 	if lost {
 		log.Warn("lease lost, result discarded")
-		return
-	}
-	// The outcome is saved even when ctx was cancelled by a shutdown.
-	saveCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
-	defer stop()
-	if err == nil {
-		err = Complete(saveCtx, w.Pool, job)
 	} else {
-		log.Warn("job failed", "error", err)
-		err = Fail(saveCtx, w.Pool, job, err, Backoff(job.Attempt, w.BackoffBase, w.BackoffLimit))
+		outcome = w.save(ctx, job, err, log)
+	}
+	if w.Observe != nil {
+		w.Observe(job, outcome, time.Since(start))
+	}
+}
+
+// save records the result of a job. It does so even when ctx was cancelled by
+// a shutdown.
+func (w *Worker) save(ctx context.Context, job Job, result error, log *slog.Logger) Outcome {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
+	defer cancel()
+
+	var err error
+	outcome := Succeeded
+	if result == nil {
+		err = Complete(ctx, w.Pool, job)
+	} else {
+		outcome = Retried
+		if job.Attempt >= job.MaxAttempts {
+			outcome = Buried
+		}
+		log.Warn("job failed", "outcome", outcome, "error", result)
+		err = Fail(ctx, w.Pool, job, result, Backoff(job.Attempt, w.BackoffBase, w.BackoffLimit))
 	}
 	if err != nil {
 		// Nothing else to do: the lease will expire and the job will run again.
 		log.Error("could not save the result", "error", err)
+		return Lost
 	}
+	return outcome
 }
 
 func (w *Worker) call(ctx context.Context, job Job, log *slog.Logger) (err error) {

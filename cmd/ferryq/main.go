@@ -6,17 +6,18 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/http"
+	"maps"
 	"os"
 	"os/signal"
+	"slices"
 	"syscall"
-	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/juandguzCasadiego/ferryq"
 	"github.com/juandguzCasadiego/ferryq/internal/api"
 	"github.com/juandguzCasadiego/ferryq/internal/handlers"
+	"github.com/juandguzCasadiego/ferryq/internal/metrics"
 	"github.com/juandguzCasadiego/ferryq/internal/migrate"
 )
 
@@ -68,27 +69,12 @@ func serve(ctx context.Context, cfg config, pool *pgxpool.Pool) error {
 	if len(cfg.apiToken) < 16 {
 		return errors.New("FERRYQ_API_TOKEN must have at least 16 characters")
 	}
-	srv := &http.Server{
-		Addr:              cfg.addr,
-		Handler:           api.New(pool, cfg.apiToken, slog.Default()),
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       2 * time.Minute,
-	}
-	failed := make(chan error, 1)
-	go func() { failed <- srv.ListenAndServe() }()
-	slog.Info("api listening", "addr", cfg.addr)
-
-	select {
-	case err := <-failed:
-		return err
-	case <-ctx.Done():
-	}
-	slog.Info("shutting down")
-	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-	defer cancel()
-	return srv.Shutdown(shutdownCtx)
+	return serveHTTP(ctx,
+		newServer(cfg.addr, api.New(pool, cfg.apiToken, slog.Default())),
+		// Only the API reports queue depth. If every worker did, the same
+		// number would show up once per replica.
+		newServer(cfg.adminAddr, adminHandler(pool, metrics.QueueDepth(pool))),
+	)
 }
 
 func work(ctx context.Context, cfg config, pool *pgxpool.Pool) error {
@@ -98,8 +84,24 @@ func work(ctx context.Context, cfg config, pool *pgxpool.Pool) error {
 	w.Lease = cfg.lease
 	w.Handlers["sleep"] = handlers.Sleep
 	w.Handlers["webhook"] = handlers.Webhook(cfg.webhookHosts)
+	recorder := metrics.NewRecorder(slices.Collect(maps.Keys(w.Handlers)))
+	w.Observe = recorder.Observe
+
+	// The admin server stays up while jobs drain, and either one failing
+	// stops the other.
+	workCtx, stopWork := context.WithCancel(ctx)
+	defer stopWork()
+	adminCtx, stopAdmin := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopAdmin()
+	adminDone := make(chan error, 1)
+	go func() {
+		adminDone <- serveHTTP(adminCtx, newServer(cfg.adminAddr, adminHandler(pool, recorder)))
+		stopWork()
+	}()
+
 	slog.Info("worker started", "id", w.ID, "queue", w.Queue, "concurrency", w.Concurrency)
-	w.Run(ctx)
+	w.Run(workCtx)
 	slog.Info("worker stopped", "id", w.ID)
-	return nil
+	stopAdmin()
+	return <-adminDone
 }

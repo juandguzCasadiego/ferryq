@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -68,13 +69,20 @@ func waitForState(t *testing.T, db ferryq.DB, id int64, want ferryq.State) {
 func TestWorkerRetriesUntilSuccess(t *testing.T) {
 	pool := setup(t)
 	id := enqueue(t, pool, ferryq.NewJob{Kind: "k"})
-	start(t, newWorker(pool, "w1", func(_ context.Context, job ferryq.Job) error {
+	w := newWorker(pool, "w1", func(_ context.Context, job ferryq.Job) error {
 		if job.Attempt < 3 {
 			return errors.New("not yet")
 		}
 		return nil
-	}))
+	})
+	var outcomes []ferryq.Outcome
+	w.Observe = func(_ ferryq.Job, o ferryq.Outcome, _ time.Duration) { outcomes = append(outcomes, o) }
+	stop := start(t, w)
 	waitForState(t, pool, id, ferryq.Done)
+	stop()
+	if want := []ferryq.Outcome{ferryq.Retried, ferryq.Retried, ferryq.Succeeded}; !slices.Equal(outcomes, want) {
+		t.Errorf("outcomes %v, want %v", outcomes, want)
+	}
 	if _, attempt, _ := jobState(t, pool, id); attempt != 3 {
 		t.Errorf("finished on attempt %d, want 3", attempt)
 	}

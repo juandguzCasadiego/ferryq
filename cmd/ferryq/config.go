@@ -12,6 +12,7 @@ import (
 type config struct {
 	databaseURL  string
 	addr         string
+	adminAddr    string // metrics and health checks, not meant to be public
 	apiToken     string
 	queue        string
 	concurrency  int
@@ -31,6 +32,7 @@ func loadConfig(getenv func(string) string) (config, error) {
 	c := config{
 		databaseURL: getenv("DATABASE_URL"),
 		addr:        get("FERRYQ_ADDR", ":8080"),
+		adminAddr:   get("FERRYQ_ADMIN_ADDR", ":9090"),
 		apiToken:    getenv("FERRYQ_API_TOKEN"),
 		queue:       get("FERRYQ_QUEUE", "default"),
 	}
