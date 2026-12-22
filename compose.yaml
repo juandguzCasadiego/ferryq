@@ -1,0 +1,45 @@
+# Local setup. The credentials here are for development only.
+x-ferryq: &ferryq
+  build: .
+  image: ferryq:dev
+  environment: &env
+    DATABASE_URL: postgres://ferryq:ferryq@db:5432/ferryq
+    FERRYQ_API_TOKEN: local-dev-token-123
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ferryq
+      POSTGRES_PASSWORD: ferryq
+      POSTGRES_DB: ferryq
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ferryq -h 127.0.0.1"]
+      interval: 2s
+      retries: 30
+
+  migrate:
+    <<: *ferryq
+    command: migrate
+    depends_on:
+      db: { condition: service_healthy }
+
+  api:
+    <<: *ferryq
+    command: serve
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:9090:9090"
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  worker:
+    <<: *ferryq
+    command: work
+    environment:
+      <<: *env
+      FERRYQ_LEASE: 10s
+    deploy:
+      replicas: 2
+    depends_on:
+      migrate: { condition: service_completed_successfully }
