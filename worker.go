@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"runtime/debug"
 	"sync"
 	"time"
@@ -36,7 +37,7 @@ type Worker struct {
 
 	Concurrency  int           // jobs run at the same time
 	Lease        time.Duration // how long a crash can go unnoticed
-	PollInterval time.Duration // wait after finding the queue empty
+	PollInterval time.Duration // average wait after finding the queue empty
 	BackoffBase  time.Duration
 	BackoffLimit time.Duration
 	// DrainTimeout is how long running jobs get to finish on shutdown before
@@ -108,7 +109,9 @@ func (w *Worker) Run(ctx context.Context) {
 			})
 		}
 		if len(claimed) == 0 {
-			sleep(ctx, w.PollInterval)
+			// Random, so that workers started together spread their polls out
+			// and a new job is noticed sooner.
+			sleep(ctx, w.PollInterval/2+rand.N(w.PollInterval))
 		}
 	}
 
